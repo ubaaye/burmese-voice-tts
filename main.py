@@ -3036,3 +3036,201 @@ async def vox_tts(
         content=resp.content,
         media_type=resp.headers.get("content-type") or "audio/wav",
     )
+
+
+# --- Video fetch by URL (V248) -------------------------------------------
+# Public routes (NO owner key — the public Recaps web app calls them
+# straight from the browser): the app's Key Scenes page POSTs a video
+# page URL (YouTube / TikTok / ...), the server downloads it with
+# yt-dlp in the background, and the app polls the job and pulls the
+# file back as a Blob. Abuse is bounded by hard caps instead of a key:
+# ONE download at a time, <=720p, <=300 MB, <=3 h long, ~10 min job
+# timeout, and the file is deleted 30 min after it becomes ready.
+# Accepted trade-off for v1: anyone who knows this service's URL can
+# burn some bandwidth/CPU within those caps; locking it with the owner
+# key would break the public app, which must call it keyless.
+
+import shutil
+from urllib.parse import urlparse
+
+VF_MAX_FILESIZE = 300 * 1024 * 1024   # 300 MB
+VF_MAX_DURATION = 3 * 60 * 60         # 3 hours, in seconds
+VF_READY_TTL_SECONDS = 30 * 60        # file deleted 30 min after ready
+VF_JOB_TIMEOUT_SECONDS = 10 * 60      # ~10 min per download
+VF_FORMAT = ("bv*[height<=720][ext=mp4]+ba[ext=m4a]"
+             "/b[height<=720][ext=mp4]/b[height<=720]")
+
+vf_jobs: dict = {}
+
+
+class VideoFetchRequest(BaseModel):
+    url: str
+
+
+def _vf_sweep():
+    """Drop expired video-fetch jobs and delete their temp dirs."""
+    now = time.time()
+    stale = [
+        jid for jid, job in vf_jobs.items()
+        if job.get("finished_at") and now - job["finished_at"] > VF_READY_TTL_SECONDS
+    ]
+    for jid in stale:
+        job = vf_jobs.pop(jid, None)
+        if job and job.get("dir"):
+            shutil.rmtree(job["dir"], ignore_errors=True)
+
+
+def _vf_any_active() -> bool:
+    """The one-download-at-a-time lock: any queued/downloading job."""
+    return any(
+        job["status"] in ("queued", "downloading") for job in vf_jobs.values()
+    )
+
+
+def _vf_status_payload(job_id: str, job: dict) -> dict:
+    out = {"job_id": job_id, "status": job["status"]}
+    if job.get("progress_pct") is not None:
+        out["progress_pct"] = job["progress_pct"]
+    if job.get("title"):
+        out["title"] = job["title"]
+    if job.get("duration"):
+        out["duration"] = job["duration"]
+    if job.get("size"):
+        out["size"] = job["size"]
+    if job["status"] == "error":
+        out["error"] = job.get("error", "")
+    return out
+
+
+def _vf_download(job_id: str, url: str):
+    """Blocking yt-dlp work; runs in a worker thread (asyncio.to_thread)."""
+    job = vf_jobs[job_id]
+    started = time.time()
+    try:
+        import yt_dlp
+    except Exception:
+        job["status"] = "error"
+        job["error"] = "yt-dlp is not installed on the server"
+        job["finished_at"] = time.time()
+        return
+    job_dir = tempfile.mkdtemp(prefix="vfetch_")
+    job["dir"] = job_dir
+
+    def _hook(d):
+        if time.time() - started > VF_JOB_TIMEOUT_SECONDS:
+            raise Exception("Download timed out (10 minute limit)")
+        if d.get("status") == "downloading":
+            job["status"] = "downloading"
+            total = d.get("total_bytes") or d.get("total_bytes_estimate")
+            got = d.get("downloaded_bytes") or 0
+            if total:
+                job["progress_pct"] = min(99, int(got * 100 / total))
+        elif d.get("status") == "finished":
+            job["progress_pct"] = 100
+
+    opts = {
+        "format": VF_FORMAT,
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(job_dir, "video.%(ext)s"),
+        "max_filesize": VF_MAX_FILESIZE,
+        "socket_timeout": 30,
+        "retries": 3,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [_hook],
+        # YouTube bot-walls most player clients from datacenter IPs;
+        # the android client still answers there (recipe proven
+        # 2026-11-09 by the Telegram bot pipeline), and web is listed
+        # for better formats on IPs that are not walled.
+        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            if info.get("_type") == "playlist":
+                entries = info.get("entries") or []
+                if entries:
+                    info = entries[0]
+            duration = info.get("duration") or 0
+            if duration > VF_MAX_DURATION:
+                raise Exception(
+                    f"Video is too long ({int(duration // 60)} min); "
+                    "the limit is 3 hours")
+            job["title"] = info.get("title") or ""
+            job["duration"] = duration
+            job["status"] = "downloading"
+            ydl.download([url])
+        files = [
+            os.path.join(job_dir, f) for f in os.listdir(job_dir)
+            if not f.endswith((".part", ".ytdl", ".temp"))
+        ]
+        files = [f for f in files if os.path.isfile(f)]
+        if not files:
+            raise Exception("Download finished but no file was produced")
+        path = max(files, key=os.path.getsize)
+        job["path"] = path
+        job["size"] = os.path.getsize(path)
+        job["status"] = "ready"
+        job["finished_at"] = time.time()
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e)[:300] or "download failed"
+        job["finished_at"] = time.time()
+        shutil.rmtree(job_dir, ignore_errors=True)
+        job["dir"] = None
+
+
+async def _vf_work(job_id: str, url: str):
+    await asyncio.to_thread(_vf_download, job_id, url)
+
+
+@app.post("/api/video/fetch")
+async def video_fetch_create(payload: VideoFetchRequest):
+    url = (payload.url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(
+            status_code=400, detail="A valid http(s) URL is required")
+    _vf_sweep()
+    job_id = uuid.uuid4().hex[:12]
+    if _vf_any_active():
+        vf_jobs[job_id] = {
+            "status": "error",
+            "error": ("busy: another video download is already in "
+                      "progress — wait for it to finish, then try again"),
+            "finished_at": time.time(),
+            "dir": None,
+        }
+        return _vf_status_payload(job_id, vf_jobs[job_id])
+    vf_jobs[job_id] = {"status": "queued", "dir": None}
+    asyncio.create_task(_vf_work(job_id, url))
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/video/fetch/{job_id}")
+async def video_fetch_status(job_id: str):
+    _vf_sweep()
+    job = vf_jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return _vf_status_payload(job_id, job)
+
+
+@app.get("/api/video/file/{job_id}")
+async def video_fetch_file(job_id: str):
+    _vf_sweep()
+    job = vf_jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job["status"] != "ready" or not job.get("path"):
+        raise HTTPException(
+            status_code=409, detail=f"Video not ready: {job['status']}")
+    ext = os.path.splitext(job["path"])[1].lower()
+    media = {
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".mov": "video/quicktime",
+    }.get(ext, "application/octet-stream")
+    return FileResponse(job["path"], media_type=media, filename=f"video{ext}")
