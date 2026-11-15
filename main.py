@@ -3143,7 +3143,7 @@ def _vf_download(job_id: str, url: str):
         # the android client still answers there (recipe proven
         # 2026-11-09 by the Telegram bot pipeline), and web is listed
         # for better formats on IPs that are not walled.
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv", "mweb", "web_safari", "web"]}},
     }
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
