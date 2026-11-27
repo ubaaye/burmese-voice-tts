@@ -2740,6 +2740,7 @@ def _features_public(features: dict) -> dict:
     out = dict(features)
     out["euler_api_key_set"] = bool(out.get("euler_api_key"))
     out["euler_api_key"] = ""
+    out.pop("live_setup_code_hash", None)
     return out
 
 
@@ -2788,6 +2789,12 @@ async def admin_settings_post(request: Request):
             raise HTTPException(
                 status_code=400, detail="euler_api_key must be a string")
         patch["euler_api_key"] = ekey.strip()
+    if "live_setup_code_hash" in body:
+        shash = body["live_setup_code_hash"]
+        if not isinstance(shash, str):
+            raise HTTPException(
+                status_code=400, detail="live_setup_code_hash must be a string")
+        patch["live_setup_code_hash"] = shash.strip()
     return _features_public(await _set_features(patch))
 
 
