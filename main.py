@@ -2541,7 +2541,7 @@ async def admin_users_set_controls(user_id: str, request: Request):
 # switch is off; a per-user admin disable ("vox" in user_controls)
 # still blocks any non-owner it is set on.
 
-_FEATURES_DEFAULT = {"vox_enabled": False, "vox_url": "", "euler_api_key": "", "live_setup_code_hash": ""}
+_FEATURES_DEFAULT = {"vox_enabled": False, "vox_url": "", "euler_api_key": "", "live_setup_code_hash": "", "live_speak_code_hash": "", "live_speak_setup_hash": ""}
 
 _VOX_OFF_MSG = (
     "VoxCPM is turned off by the admin. "
@@ -2568,11 +2568,15 @@ def _features_from_value(value) -> dict:
     url = value.get("vox_url")
     ekey = value.get("euler_api_key")
     shash = value.get("live_setup_code_hash")
+    spk = value.get("live_speak_code_hash")
+    sps = value.get("live_speak_setup_hash")
     return {
         "vox_enabled": bool(value.get("vox_enabled")),
         "vox_url": url if isinstance(url, str) else "",
         "euler_api_key": ekey if isinstance(ekey, str) else "",
         "live_setup_code_hash": shash if isinstance(shash, str) else "",
+        "live_speak_code_hash": spk if isinstance(spk, str) else "",
+        "live_speak_setup_hash": sps if isinstance(sps, str) else "",
     }
 
 
@@ -2741,6 +2745,8 @@ def _features_public(features: dict) -> dict:
     out["euler_api_key_set"] = bool(out.get("euler_api_key"))
     out["euler_api_key"] = ""
     out.pop("live_setup_code_hash", None)
+    out.pop("live_speak_code_hash", None)
+    out.pop("live_speak_setup_hash", None)
     return out
 
 
@@ -2795,6 +2801,18 @@ async def admin_settings_post(request: Request):
             raise HTTPException(
                 status_code=400, detail="live_setup_code_hash must be a string")
         patch["live_setup_code_hash"] = shash.strip()
+    if "live_speak_code_hash" in body:
+        spk = body["live_speak_code_hash"]
+        if not isinstance(spk, str):
+            raise HTTPException(
+                status_code=400, detail="live_speak_code_hash must be a string")
+        patch["live_speak_code_hash"] = spk.strip()
+    if "live_speak_setup_hash" in body:
+        sps = body["live_speak_setup_hash"]
+        if not isinstance(sps, str):
+            raise HTTPException(
+                status_code=400, detail="live_speak_setup_hash must be a string")
+        patch["live_speak_setup_hash"] = sps.strip()
     return _features_public(await _set_features(patch))
 
 
@@ -3059,3 +3077,126 @@ async def live_setup_key(request: Request):
     except HTTPException:
         return JSONResponse({"ok": False, "error": "Server မှာ သိမ်းလို့ မရပါ"}, status_code=503)
     return {"ok": True}
+
+
+# ---------- LIVE comment reader (speak) ----------
+# The studio page posts comment/gift text to /api/live/speak and plays
+# back Burmese Edge-TTS (Thiha) audio. Access uses a low-privilege
+# speak code the owner chooses ONCE via /speak-setup (only SHA-256
+# hashes are stored; the one-time setup code is burned after use).
+# The speak code can only synthesize short texts -- it grants nothing
+# else -- so it is safe to keep in the page's localStorage.
+_SPEAK_SETUP_HTML = """<!DOCTYPE html>
+<html lang="my"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speak Code Setup</title>
+<style>
+body{background:#0b1220;color:#e8edf5;font-family:system-ui,sans-serif;margin:0;padding:24px}
+.card{max-width:420px;margin:8vh auto;background:#131c2e;border:1px solid #263650;border-radius:16px;padding:22px}
+h1{font-size:19px;margin:0 0 6px}p{color:#9fb0c9;font-size:14px;line-height:1.55}
+label{display:block;font-size:13px;color:#9fb0c9;margin:14px 0 5px}
+input{width:100%;box-sizing:border-box;background:#0b1220;border:1px solid #263650;border-radius:10px;color:#e8edf5;padding:12px;font-size:15px}
+button{width:100%;margin-top:18px;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:13px;font-size:16px;font-weight:600}
+#msg{margin-top:14px;font-size:14px;line-height:1.55}
+</style></head><body><div class="card">
+<h1>&#128266; Comment အသံဖတ် Code</h1>
+<p>LIVE comment တွေ အသံနဲ့ ဖတ်ပြဖို့ code တစ်ခု သတ်မှတ်ပါ။ ကိုယ် မှတ်မိလွယ်တဲ့ စကားလုံး တစ်ခုခု ထားပါ (ဥပမာ ကိုယ့်နာမည် + ဂဏန်း)။ နောက်ပိုင်း studio page မှာ ဒီ code ကို တစ်ခါ ထည့်ရပါမယ်။</p>
+<label>Setup Code (Nelo ပေးတဲ့ code)</label>
+<input id="code" autocomplete="off" placeholder="setup code">
+<label>Speak Code အသစ် (ကိုယ် ရွေးပါ)</label>
+<input id="speak" autocomplete="off" placeholder="speak code">
+<button id="btn">သိမ်းမယ်</button>
+<div id="msg"></div>
+</div>
+<script>
+document.getElementById('btn').onclick = async () => {
+  const msg = document.getElementById('msg');
+  const code = document.getElementById('code').value.trim();
+  const speak = document.getElementById('speak').value.trim();
+  if (!code || !speak) { msg.textContent = '❌ Code နှစ်ခုလုံး ထည့်ပါ'; return; }
+  msg.textContent = '⏳ သိမ်းနေတယ်…';
+  try {
+    const r = await fetch('/api/live/setup-speak', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code: code, speak_code: speak})});
+    const j = await r.json();
+    if (j.ok) { msg.textContent = '✅ သိမ်းပြီးပြီ! Studio page မှာ "အသံဖတ် code" နေရာ ဒီ code ကို ထည့်ပြီး အသံဖတ် ဖွင့်လို့ရပါပြီ။'; }
+    else { msg.textContent = '❌ ' + (j.error || 'မအောင်မြင်ပါ'); }
+  } catch (e) { msg.textContent = '❌ Server နဲ့ ချိတ်လို့ မရပါ — ခဏနေမှ ပြန်စမ်းပါ'; }
+};
+</script></body></html>"""
+
+
+@app.get("/speak-setup", response_class=HTMLResponse)
+async def speak_setup_page():
+    return HTMLResponse(_SPEAK_SETUP_HTML)
+
+
+@app.post("/api/live/setup-speak")
+async def live_setup_speak(request: Request):
+    import hashlib as _hashlib
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    code = str(body.get("code") or "").strip()
+    speak = str(body.get("speak_code") or "").strip()
+    if len(speak) < 4:
+        return JSONResponse({"ok": False, "error": "Speak code အနည်းဆုံး ၄ လုံး ထားပါ"}, status_code=400)
+    feats = await _get_features()
+    want = str(feats.get("live_speak_setup_hash") or "")
+    if not want:
+        return JSONResponse({"ok": False, "error": "Setup code မရှိတော့ပါ (သုံးပြီးသား ဖြစ်နိုင်ပါတယ်) — Nelo ဆီ code အသစ် တောင်းပါ"}, status_code=403)
+    if not code or _hashlib.sha256(code.encode("utf-8")).hexdigest() != want:
+        return JSONResponse({"ok": False, "error": "Setup code မှားနေပါတယ်"}, status_code=403)
+    try:
+        await _set_features({
+            "live_speak_code_hash": _hashlib.sha256(speak.encode("utf-8")).hexdigest(),
+            "live_speak_setup_hash": "",
+        })
+    except HTTPException:
+        return JSONResponse({"ok": False, "error": "Server မှာ သိမ်းလို့ မရပါ"}, status_code=503)
+    return {"ok": True}
+
+
+_SPEAK_TIMES: list = []
+
+
+@app.post("/api/live/speak")
+async def live_speak(request: Request):
+    import hashlib as _hashlib
+    import time as _time
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    code = str(body.get("code") or "").strip()
+    text = str(body.get("text") or "").strip()
+    feats = await _get_features()
+    want = str(feats.get("live_speak_code_hash") or "")
+    if not want:
+        return JSONResponse({"ok": False, "error": "Speak code မသတ်မှတ်ရသေးပါ — /speak-setup မှာ အရင် လုပ်ပါ"}, status_code=403)
+    if not code or _hashlib.sha256(code.encode("utf-8")).hexdigest() != want:
+        return JSONResponse({"ok": False, "error": "Speak code မှားနေပါတယ်"}, status_code=403)
+    if not text:
+        return JSONResponse({"ok": False, "error": "Text မပါပါ"}, status_code=400)
+    if len(text) > 150:
+        text = text[:150]
+    now = _time.monotonic()
+    while _SPEAK_TIMES and now - _SPEAK_TIMES[0] > 60:
+        _SPEAK_TIMES.pop(0)
+    if len(_SPEAK_TIMES) >= 45:
+        return JSONResponse({"ok": False, "error": "ခဏစောင့်ပါ (rate limit)"}, status_code=429)
+    _SPEAK_TIMES.append(now)
+    try:
+        path = await _edge_synth_file(text, "my-MM-ThihaNeural", "+0%", "+0Hz")
+    except Exception:
+        return JSONResponse({"ok": False, "error": "အသံ ထုတ်မရပါ"}, status_code=503)
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    finally:
+        _silent_remove(path)
+    return Response(content=data, media_type="audio/mpeg")
