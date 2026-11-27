@@ -19,6 +19,7 @@ from typing import Any
 import edge_tts
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from starlette.websockets import WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -62,29 +63,6 @@ EL_DEFAULT_MODEL_ID = "eleven_v4"
 # Gemini TTS proxy: the API key lives ONLY in this server's environment.
 # It is never sent to the web app or included in any response/log.
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-
-
-def _parse_gemini_key_pool():
-    """All server-side Gemini keys: GEMINI_API_KEYS (comma / newline /
-    semicolon separated — the owner's AI Studio keys) plus the legacy
-    single GEMINI_API_KEY, de-duplicated, order preserved. Server-key
-    Gemini calls rotate through this pool on quota (429) errors, so
-    one spent key no longer blocks the owner / Pro-code paths."""
-    pool = []
-    for raw in (os.environ.get("GEMINI_API_KEYS", ""), GEMINI_API_KEY):
-        for part in re.split(r"[,\n;]+", raw or ""):
-            k = part.strip()
-            if k and k not in pool:
-                pool.append(k)
-    return pool
-
-
-GEMINI_KEY_POOL = _parse_gemini_key_pool()
-if not GEMINI_API_KEY and GEMINI_KEY_POOL:
-    # Keep every single-key consumer (health, _resolve_pub_key,
-    # status) working when only the pool variable is configured.
-    GEMINI_API_KEY = GEMINI_KEY_POOL[0]
-
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
 GEMINI_TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts")
 GEMINI_DEFAULT_VOICE = "Kore"
@@ -1046,107 +1024,28 @@ def _pcm_to_wav(pcm: bytes, sample_rate: int, channels: int = 1,
     return header + pcm
 
 
-def _hiss_burst_cut(samples, sample_rate):
-    """Sample index to cut at to remove a trailing Gemini hiss burst,
-    or None when no clear burst is present. Detection (proven on live
-    captures, 2026-11-13): 50 ms windows find the final active run; it
-    is a burst when it is short (<=0.75 s) and all noise-like (mean
-    ZCR >= 0.08, min ZCR > 0.05, >=60% of windows ZCR > 0.06) and a
-    >=80 ms silence gap separates it from the speech — the gap is
-    measured at 10 ms resolution from the end of the last window at
-    or above -45 dB, with >=75% of the gap below -50 dB. The cut
-    keeps a 40 ms silence pad after the real speech end."""
-    def win_stats(seg):
-        rms = math.sqrt(sum(x * x for x in seg) / len(seg))
-        db = 20 * math.log10(rms / 32768.0) if rms > 0 else -99.0
-        zcr = (sum(1 for j in range(1, len(seg))
-                   if (seg[j - 1] < 0) != (seg[j] < 0)) / len(seg))
-        return db, zcr
-
-    def windows(win_ms):
-        win = max(1, int(sample_rate * win_ms / 1000))
-        out = []
-        for i in range(0, len(samples), win):
-            seg = samples[i:i + win]
-            if len(seg) < win // 4:
-                break
-            db, zcr = win_stats(seg)
-            out.append((i, len(seg), db, zcr))
-        return out
-
-    ws = windows(50)
-    active = [k for k, (i, n, db, zc) in enumerate(ws) if db > -45.0]
-    if not active:
-        return None
-    last = active[-1]
-    t = last
-    while t - 1 >= 0 and ws[t - 1][2] > -45.0:
-        t -= 1
-    if t == 0:
-        return None
-    tail = ws[t:last + 1]
-    tail_s = sum(n for i, n, db, zc in tail) / sample_rate
-    if tail_s > 0.75:
-        return None
-    mean_zcr = (sum(zc * n for i, n, db, zc in tail)
-                / sum(n for i, n, db, zc in tail))
-    min_zcr = min(zc for i, n, db, zc in tail)
-    frac = sum(1 for i, n, db, zc in tail if zc > 0.06) / len(tail)
-    if mean_zcr < 0.08 or min_zcr <= 0.05 or frac < 0.6:
-        return None
-    tail_start = ws[t][0] / sample_rate
-    subs = windows(10)
-    before = [s for s in subs
-              if (s[0] + s[1]) / sample_rate <= tail_start + 1e-9]
-    loud = [s for s in before if s[2] >= -45.0]
-    if not loud:
-        return None
-    speech_end = (loud[-1][0] + loud[-1][1]) / sample_rate
-    gap_subs = [s for s in before if s[0] / sample_rate >= speech_end - 1e-9]
-    gap_ms = (tail_start - speech_end) * 1000
-    deep = (sum(1 for s in gap_subs if s[2] < -50.0)
-            / len(gap_subs)) if gap_subs else 0.0
-    if gap_ms < 80 or deep < 0.75:
-        return None
-    return int((speech_end + 0.040) * sample_rate)
-
-
 def _clean_gemini_pcm(pcm: bytes, sample_rate: int) -> bytes:
     """Trim edge junk from Gemini's raw PCM (16-bit little-endian mono).
 
     Live captures show two artifacts: impulse spikes within the first
     ~10 ms (then silence before the speech starts), and a short loud
-    segment that appears AFTER a silence gap following the last
-    speech — a detached trailing artifact. Two spectra are confirmed:
-    a DC-heavy "blip" (click/thud) and, since 2026-11-13, a
-    high-frequency HISS burst (~0.2 s, RMS louder than the speech,
-    ~62% of energy at 6-12 kHz, high zero-crossing rate) that users
-    hear as a "shhh" at the end of every generated file. This trims
-    leading spikes and silence up to the first sustained speech, cuts
-    everything after the real speech end (+40 ms pad), and applies a
-    10 ms linear fade-in / 15 ms linear fade-out at the cut points so
-    the cuts themselves never click.
+    DC-heavy segment that appears AFTER a >=200 ms silence gap
+    following the last speech — a detached trailing "blip" that sounds
+    like a click/thud at the very end. This trims leading spikes and
+    silence up to the first sustained speech, cuts everything after
+    the real speech end (+40 ms pad), and applies a 10 ms linear
+    fade-in / 15 ms linear fade-out at the cut points so the cuts
+    themselves never click.
 
-    Analysis uses 10 ms windows (per-window RMS, mean and zero-crossing
-    rate). The tail walk skips windows that are quiet (rms <= 0.02) or
-    DC-heavy (|mean| > 0.04 and |mean| >= 0.3 * rms). One refinement
-    over a plain backward walk: a loud run detached from the speech by
-    a >=150 ms quiet gap whose windows lean DC ON AVERAGE is treated as
+    Analysis uses 10 ms windows (per-window RMS and mean). The tail
+    walk skips windows that are quiet (rms <= 0.02) or DC-heavy
+    (|mean| > 0.04 and |mean| >= 0.3 * rms). One refinement over a
+    plain backward walk: a loud run detached from the speech by a
+    >=150 ms quiet gap whose windows lean DC ON AVERAGE is treated as
     one artifact blip and skipped whole — in the captured fixture the
     blip's individual windows straddle the 0.3 DC ratio, so a purely
     per-window walk stops inside the junk. A detached run that does
     NOT lean DC is kept (it could be a real final word after a pause).
-
-    The HISS burst is removed by a pre-pass (_hiss_burst_cut) before
-    the walk: at 10 ms resolution the burst fragments (DC-heavy
-    windows, ~30 ms zero holes), but at 50 ms resolution it is one
-    loud run after a clear silence gap. The pre-pass cuts at the gap
-    (+40 ms pad) when the gap is >=80 ms (measured at 10 ms
-    resolution, >=75% of it below -50 dB) and the final run is short
-    (<=0.75 s) and all noise-like — mean ZCR >= 0.08, min ZCR > 0.05,
-    >=60% of its 50 ms windows with ZCR > 0.06. Voiced speech always
-    contains low-ZCR vowel windows, so a run with none is hiss, not a
-    word; anything less clear is left unchanged for the walk.
 
     Safety: if no sustained speech is found, or the trim would remove
     more than 40% of the total duration, the original PCM is returned
@@ -1159,19 +1058,6 @@ def _clean_gemini_pcm(pcm: bytes, sample_rate: int) -> bytes:
     samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
     if sys.byteorder == "big":
         samples.byteswap()
-    # Hiss-burst pre-pass (2026-11-13): truncate a trailing hiss burst
-    # before the edge walk below analyses the audio. `pcm` is updated
-    # too, so the walk's "return pcm unchanged" exits below return the
-    # truncated audio, not the bursted original.
-    cut = _hiss_burst_cut(samples, sample_rate)
-    if cut is not None and 0 < cut < len(samples):
-        samples = samples[:cut]
-        if sys.byteorder == "big":
-            swapped = samples[:]
-            swapped.byteswap()
-            pcm = swapped.tobytes()
-        else:
-            pcm = samples.tobytes()
     n = len(samples)
     win = max(1, sample_rate // 100)  # 10 ms
     nwin = n // win
@@ -1268,22 +1154,21 @@ def _clean_gemini_pcm(pcm: bytes, sample_rate: int) -> bytes:
 async def gemini_status(request: Request):
     """Report whether Gemini TTS is configured, and which model is in use."""
     _require_owner(request)
-    if not GEMINI_KEY_POOL:
+    if not GEMINI_API_KEY:
         return {"configured": False}
-    return {"configured": True, "model": GEMINI_TTS_MODEL,
-            "keys": len(GEMINI_KEY_POOL)}
+    return {"configured": True, "model": GEMINI_TTS_MODEL}
 
 
 @app.post("/api/gemini/tts")
 async def gemini_tts(req: GeminiTTSRequest, request: Request):
-    """Generate speech via Gemini TTS using the server-side key pool."""
+    """Generate speech via Gemini TTS using the server-side key."""
     _require_owner(request)
-    if not GEMINI_KEY_POOL:
+    if not GEMINI_API_KEY:
         raise HTTPException(
             status_code=503,
             detail="Gemini is not configured on the server (GEMINI_API_KEY missing)",
         )
-    return await _gemini_tts_server(req)
+    return await _gemini_tts_core(req, GEMINI_API_KEY)
 
 
 async def _gemini_tts_core(req: GeminiTTSRequest, api_key: str):
@@ -1425,29 +1310,6 @@ async def _gemini_tts_core(req: GeminiTTSRequest, api_key: str):
     return Response(content=_pcm_to_wav(pcm, sample_rate), media_type="audio/wav")
 
 
-async def _gemini_tts_server(req: GeminiTTSRequest):
-    """Gemini TTS on the SERVER's key pool (private owner route and
-    the public owner / Pro-code paths): try each configured key in
-    order, moving to the next ONLY when Gemini reports quota
-    exhaustion (429). Any other error surfaces immediately with its
-    true status — a bad request must not burn the remaining keys."""
-    if not GEMINI_KEY_POOL:
-        raise HTTPException(
-            status_code=503,
-            detail="Gemini is not configured on the server (GEMINI_API_KEY missing)",
-        )
-    last_exc = None
-    for key in GEMINI_KEY_POOL:
-        try:
-            return await _gemini_tts_core(req, key)
-        except HTTPException as e:
-            if e.status_code == 429:
-                last_exc = e
-                continue
-            raise
-    raise last_exc
-
-
 # --- Gemini translate (text -> Burmese, key stays server-side) ---
 # Added for the Telegram bot's full-conversion path: the bot cannot
 # call Gemini directly from its sandbox (its credential plumbing can
@@ -1487,28 +1349,12 @@ async def gemini_translate(req: GeminiTranslateRequest, request: Request):
     """Translate one text chunk into spoken-style Burmese via Gemini,
     using the server-side key."""
     _require_owner(request)
-    if not GEMINI_KEY_POOL:
+    if not GEMINI_API_KEY:
         raise HTTPException(
             status_code=503,
             detail="Gemini is not configured on the server (GEMINI_API_KEY missing)",
         )
-    return await _gemini_translate_server(req.text)
-
-
-async def _gemini_translate_server(text: str):
-    """Translate on the SERVER's key pool: same rotation rule as TTS —
-    the next key is tried only on a 429; every other status (the bot
-    depends on true provider statuses) surfaces unchanged."""
-    last_exc = None
-    for key in GEMINI_KEY_POOL:
-        try:
-            return await _gemini_translate_core(text, key)
-        except HTTPException as e:
-            if e.status_code == 429:
-                last_exc = e
-                continue
-            raise
-    raise last_exc
+    return await _gemini_translate_core(req.text, GEMINI_API_KEY)
 
 
 async def _gemini_translate_core(text: str, api_key: str):
@@ -2045,13 +1891,7 @@ async def pub_gemini_tts(req: GeminiTTSRequest, request: Request):
     await _check_mode_enabled(user_id, "gemini")
     api_key, code, needs_bind, server_key = await _resolve_pub_key(
         request, user_id, user_email, "X-Gemini-Key", "GEMINI_API_KEY")
-    if server_key:
-        # Owner / Pro-code callers run on the server's key POOL
-        # (rotates past a quota-spent key); a visitor's own key is
-        # used exactly as given, with no rotation.
-        resp = await _gemini_tts_server(req)
-    else:
-        resp = await _gemini_tts_core(req, api_key)
+    resp = await _gemini_tts_core(req, api_key)
     await _pro_code_touch(code, user_id, needs_bind)
     return resp
 
@@ -2701,7 +2541,7 @@ async def admin_users_set_controls(user_id: str, request: Request):
 # switch is off; a per-user admin disable ("vox" in user_controls)
 # still blocks any non-owner it is set on.
 
-_FEATURES_DEFAULT = {"vox_enabled": False, "vox_url": ""}
+_FEATURES_DEFAULT = {"vox_enabled": False, "vox_url": "", "euler_api_key": ""}
 
 _VOX_OFF_MSG = (
     "VoxCPM is turned off by the admin. "
@@ -2726,9 +2566,11 @@ def _features_from_value(value) -> dict:
     if not isinstance(value, dict):
         return dict(_FEATURES_DEFAULT)
     url = value.get("vox_url")
+    ekey = value.get("euler_api_key")
     return {
         "vox_enabled": bool(value.get("vox_enabled")),
         "vox_url": url if isinstance(url, str) else "",
+        "euler_api_key": ekey if isinstance(ekey, str) else "",
     }
 
 
@@ -2890,12 +2732,22 @@ async def _el_voice_untrack(user_id: str, voice_id: str):
     await _set_el_user_voices(mapping)
 
 
+def _features_public(features: dict) -> dict:
+    """Feature settings for API responses: the stored Euler API key
+    is a secret, so it is replaced by a boolean 'is set' flag."""
+    out = dict(features)
+    out["euler_api_key_set"] = bool(out.get("euler_api_key"))
+    out["euler_api_key"] = ""
+    return out
+
+
 @app.get("/api/admin/settings")
 async def admin_settings_get(request: Request):
-    """Current feature settings (owner only)."""
+    """Current feature settings (owner only). The Euler API key is
+    never returned, only whether one is stored."""
     await _require_admin(request)
     _require_pro_store()
-    return await _get_features()
+    return _features_public(await _get_features())
 
 
 @app.post("/api/admin/settings")
@@ -2928,7 +2780,13 @@ async def admin_settings_post(request: Request):
                 status_code=400,
                 detail="vox_url must be empty or start with https://")
         patch["vox_url"] = url
-    return await _set_features(patch)
+    if "euler_api_key" in body:
+        ekey = body["euler_api_key"]
+        if not isinstance(ekey, str):
+            raise HTTPException(
+                status_code=400, detail="euler_api_key must be a string")
+        patch["euler_api_key"] = ekey.strip()
+    return _features_public(await _set_features(patch))
 
 
 @app.get("/api/pub/vox/status")
@@ -3038,199 +2896,82 @@ async def vox_tts(
     )
 
 
-# --- Video fetch by URL (V248) -------------------------------------------
-# Public routes (NO owner key — the public Recaps web app calls them
-# straight from the browser): the app's Key Scenes page POSTs a video
-# page URL (YouTube / TikTok / ...), the server downloads it with
-# yt-dlp in the background, and the app polls the job and pulls the
-# file back as a Blob. Abuse is bounded by hard caps instead of a key:
-# ONE download at a time, <=720p, <=300 MB, <=3 h long, ~10 min job
-# timeout, and the file is deleted 30 min after it becomes ready.
-# Accepted trade-off for v1: anyone who knows this service's URL can
-# burn some bandwidth/CPU within those caps; locking it with the owner
-# key would break the public app, which must call it keyless.
+# --- TikTok LIVE relay (Euler Stream backup route) ---
+# The LIVE pages normally connect to Euler's WebSocket directly from
+# the phone browser. This relay is the backup path: the page opens
+# wss://<this server>/api/live/ws?username=<tiktok>&key=<euler key>
+# and the server opens the Euler socket upstream and pipes frames
+# both ways, forwarding Euler's close code so the page's status
+# logic (4401 bad key, 4404 not live, ...) works unchanged.
+# The key comes from the page (it already stores it locally) or,
+# when the page sends none, from the admin-stored euler_api_key
+# (POST /api/admin/settings). It is never logged and never stored
+# per-connection.
 
-import shutil
-from urllib.parse import urlparse
-
-VF_MAX_FILESIZE = 300 * 1024 * 1024   # 300 MB
-VF_MAX_DURATION = 3 * 60 * 60         # 3 hours, in seconds
-VF_READY_TTL_SECONDS = 30 * 60        # file deleted 30 min after ready
-VF_JOB_TIMEOUT_SECONDS = 10 * 60      # ~10 min per download
-VF_FORMAT = ("bv*[height<=720][ext=mp4]+ba[ext=m4a]"
-             "/b[height<=720][ext=mp4]/b[height<=720]")
-
-vf_jobs: dict = {}
-
-
-class VideoFetchRequest(BaseModel):
-    url: str
-
-
-def _vf_sweep():
-    """Drop expired video-fetch jobs and delete their temp dirs."""
-    now = time.time()
-    stale = [
-        jid for jid, job in vf_jobs.items()
-        if job.get("finished_at") and now - job["finished_at"] > VF_READY_TTL_SECONDS
-    ]
-    for jid in stale:
-        job = vf_jobs.pop(jid, None)
-        if job and job.get("dir"):
-            shutil.rmtree(job["dir"], ignore_errors=True)
-
-
-def _vf_any_active() -> bool:
-    """The one-download-at-a-time lock: any queued/downloading job."""
-    return any(
-        job["status"] in ("queued", "downloading") for job in vf_jobs.values()
-    )
-
-
-def _vf_status_payload(job_id: str, job: dict) -> dict:
-    out = {"job_id": job_id, "status": job["status"]}
-    if job.get("progress_pct") is not None:
-        out["progress_pct"] = job["progress_pct"]
-    if job.get("title"):
-        out["title"] = job["title"]
-    if job.get("duration"):
-        out["duration"] = job["duration"]
-    if job.get("size"):
-        out["size"] = job["size"]
-    if job["status"] == "error":
-        out["error"] = job.get("error", "")
-    return out
-
-
-def _vf_download(job_id: str, url: str):
-    """Blocking yt-dlp work; runs in a worker thread (asyncio.to_thread)."""
-    job = vf_jobs[job_id]
-    started = time.time()
-    try:
-        import yt_dlp
-    except Exception:
-        job["status"] = "error"
-        job["error"] = "yt-dlp is not installed on the server"
-        job["finished_at"] = time.time()
+@app.websocket("/api/live/ws")
+async def live_ws_relay(websocket: WebSocket):
+    username = (websocket.query_params.get("username") or "old.burma.com").strip()
+    api_key = (websocket.query_params.get("key") or "").strip()
+    if not api_key:
+        api_key = (await _get_features()).get("euler_api_key") or ""
+    await websocket.accept()
+    if not api_key:
+        await websocket.close(code=4401, reason="No Euler API key configured")
         return
-    job_dir = tempfile.mkdtemp(prefix="vfetch_")
-    job["dir"] = job_dir
-
-    def _hook(d):
-        if time.time() - started > VF_JOB_TIMEOUT_SECONDS:
-            raise Exception("Download timed out (10 minute limit)")
-        if d.get("status") == "downloading":
-            job["status"] = "downloading"
-            total = d.get("total_bytes") or d.get("total_bytes_estimate")
-            got = d.get("downloaded_bytes") or 0
-            if total:
-                job["progress_pct"] = min(99, int(got * 100 / total))
-        elif d.get("status") == "finished":
-            job["progress_pct"] = 100
-
-    opts = {
-        "format": VF_FORMAT,
-        "merge_output_format": "mp4",
-        "outtmpl": os.path.join(job_dir, "video.%(ext)s"),
-        "max_filesize": VF_MAX_FILESIZE,
-        "socket_timeout": 30,
-        "retries": 3,
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "progress_hooks": [_hook],
-        # YouTube bot-walls most player clients from datacenter IPs;
-        # the android client still answers there (recipe proven
-        # 2026-11-09 by the Telegram bot pipeline), and web is listed
-        # for better formats on IPs that are not walled.
-        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv", "mweb", "web_safari", "web"]}},
-    }
+    import urllib.parse as _up
+    upstream_url = (
+        "wss://ws.eulerstream.com?uniqueId=" + _up.quote(username, safe="")
+        + "&apiKey=" + _up.quote(api_key, safe="")
+    )
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if info.get("_type") == "playlist":
-                entries = info.get("entries") or []
-                if entries:
-                    info = entries[0]
-            duration = info.get("duration") or 0
-            if duration > VF_MAX_DURATION:
-                raise Exception(
-                    f"Video is too long ({int(duration // 60)} min); "
-                    "the limit is 3 hours")
-            job["title"] = info.get("title") or ""
-            job["duration"] = duration
-            job["status"] = "downloading"
-            ydl.download([url])
-        files = [
-            os.path.join(job_dir, f) for f in os.listdir(job_dir)
-            if not f.endswith((".part", ".ytdl", ".temp"))
-        ]
-        files = [f for f in files if os.path.isfile(f)]
-        if not files:
-            raise Exception("Download finished but no file was produced")
-        path = max(files, key=os.path.getsize)
-        job["path"] = path
-        job["size"] = os.path.getsize(path)
-        job["status"] = "ready"
-        job["finished_at"] = time.time()
-    except Exception as e:
-        job["status"] = "error"
-        job["error"] = str(e)[:300] or "download failed"
-        job["finished_at"] = time.time()
-        shutil.rmtree(job_dir, ignore_errors=True)
-        job["dir"] = None
+        from websockets.asyncio.client import connect as _ws_connect
+        from websockets.exceptions import ConnectionClosed as _WsClosed
+    except Exception:
+        await websocket.close(code=4503, reason="Relay library unavailable")
+        return
+    try:
+        async with _ws_connect(upstream_url, ping_interval=20, ping_timeout=20) as upstream:
+            async def _pipe_up():
+                try:
+                    while True:
+                        msg = await websocket.receive_text()
+                        await upstream.send(msg)
+                except Exception:
+                    pass
 
+            async def _pipe_down():
+                try:
+                    async for msg in upstream:
+                        if isinstance(msg, bytes):
+                            await websocket.send_bytes(msg)
+                        else:
+                            await websocket.send_text(msg)
+                except Exception:
+                    pass
 
-async def _vf_work(job_id: str, url: str):
-    await asyncio.to_thread(_vf_download, job_id, url)
-
-
-@app.post("/api/video/fetch")
-async def video_fetch_create(payload: VideoFetchRequest):
-    url = (payload.url or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(
-            status_code=400, detail="A valid http(s) URL is required")
-    _vf_sweep()
-    job_id = uuid.uuid4().hex[:12]
-    if _vf_any_active():
-        vf_jobs[job_id] = {
-            "status": "error",
-            "error": ("busy: another video download is already in "
-                      "progress — wait for it to finish, then try again"),
-            "finished_at": time.time(),
-            "dir": None,
-        }
-        return _vf_status_payload(job_id, vf_jobs[job_id])
-    vf_jobs[job_id] = {"status": "queued", "dir": None}
-    asyncio.create_task(_vf_work(job_id, url))
-    return {"job_id": job_id, "status": "queued"}
-
-
-@app.get("/api/video/fetch/{job_id}")
-async def video_fetch_status(job_id: str):
-    _vf_sweep()
-    job = vf_jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return _vf_status_payload(job_id, job)
-
-
-@app.get("/api/video/file/{job_id}")
-async def video_fetch_file(job_id: str):
-    _vf_sweep()
-    job = vf_jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    if job["status"] != "ready" or not job.get("path"):
-        raise HTTPException(
-            status_code=409, detail=f"Video not ready: {job['status']}")
-    ext = os.path.splitext(job["path"])[1].lower()
-    media = {
-        ".mp4": "video/mp4",
-        ".webm": "video/webm",
-        ".mkv": "video/x-matroska",
-        ".mov": "video/quicktime",
-    }.get(ext, "application/octet-stream")
-    return FileResponse(job["path"], media_type=media, filename=f"video{ext}")
+            up_task = asyncio.create_task(_pipe_up())
+            down_task = asyncio.create_task(_pipe_down())
+            _done, pending = await asyncio.wait(
+                {up_task, down_task}, return_when=asyncio.FIRST_COMPLETED)
+            for _t in pending:
+                _t.cancel()
+            close_code = 1000
+            close_reason = ""
+            if upstream.close_code is not None:
+                close_code = upstream.close_code
+                close_reason = (upstream.close_reason or "")[:120]
+            try:
+                await websocket.close(code=close_code, reason=close_reason)
+            except Exception:
+                pass
+    except _WsClosed as exc:
+        try:
+            await websocket.close(code=exc.code or 1011,
+                                  reason=(exc.reason or "")[:120])
+        except Exception:
+            pass
+    except Exception:
+        try:
+            await websocket.close(code=4502, reason="Upstream connect failed")
+        except Exception:
+            pass
