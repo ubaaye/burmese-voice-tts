@@ -3161,6 +3161,76 @@ async def live_setup_speak(request: Request):
 
 _SPEAK_TIMES: list = []
 
+def _speak_trim_wav(wav_bytes: bytes) -> bytes:
+    """Burst-aware tail trim for Gemini WAV on the speak path.
+
+    Gemini sometimes appends a detached loud hiss burst after a short
+    near-silent gap. If the file's last long quiet gap (>=80 ms below
+    -50 dB) is followed by a SHORT (<0.5 s) loud, high-ZCR tail block,
+    cut at the gap (+40 ms pad, 15 ms fade-out). Anything else is
+    returned unchanged.
+    """
+    import array as _array
+    import io as _io
+    import math as _math
+    import wave as _wave
+    try:
+        with _wave.open(_io.BytesIO(wav_bytes), "rb") as w:
+            sr = w.getframerate(); ch = w.getnchannels(); sw = w.getsampwidth()
+            raw = w.readframes(w.getnframes())
+        if sw != 2 or ch != 1 or sr <= 0:
+            return wav_bytes
+        a = _array.array("h"); a.frombytes(raw)
+        win = max(1, sr // 100)
+        nw = len(a) // win
+        if nw < 30:
+            return wav_bytes
+        dbs = []; zcrs = []
+        for i in range(nw):
+            seg = a[i * win:(i + 1) * win]
+            rms = (sum(x * x for x in seg) / len(seg)) ** 0.5 if seg else 0
+            dbs.append(20 * _math.log10(rms / 32768) if rms > 0 else -99.0)
+            zcrs.append((sum(1 for j in range(1, len(seg)) if (seg[j] >= 0) != (seg[j - 1] >= 0)) / len(seg)) if len(seg) > 1 else 0.0)
+        # last maximal quiet run (<= -50 dB) of >= 8 windows in the final 60%
+        best = None
+        i = nw - 1
+        while i >= nw // 3:
+            if dbs[i] <= -50:
+                j = i
+                while j >= 0 and dbs[j] <= -50:
+                    j -= 1
+                if i - j >= 8:
+                    best = (j + 1, i)  # (gap_start, gap_end) inclusive
+                    break
+                i = j
+            else:
+                i -= 1
+        if best is None:
+            return wav_bytes
+        gap_start, gap_end = best
+        tail = range(gap_end + 1, nw)
+        tail_len = nw - (gap_end + 1)
+        if tail_len <= 0 or tail_len > 50:  # tail block must be 0..0.5 s
+            return wav_bytes
+        loud = [k for k in tail if dbs[k] > -30]
+        if not loud:
+            return wav_bytes
+        mean_zcr = sum(zcrs[k] for k in tail) / max(1, tail_len)
+        mean_db = sum(dbs[k] for k in tail) / max(1, tail_len)
+        if mean_zcr < 0.08 or mean_db < -28:
+            return wav_bytes
+        cut = min(len(a), (gap_start + 4) * win)
+        kept = a[:cut]
+        fade = min(sr * 15 // 1000, len(kept))
+        base = len(kept) - fade
+        for j in range(fade):
+            kept[base + j] = int(kept[base + j] * ((fade - j) / fade))
+        return _pcm_to_wav(kept.tobytes(), sr)
+    except Exception:
+        return wav_bytes
+
+
+
 
 @app.post("/api/live/speak")
 async def live_speak(request: Request):
@@ -3198,7 +3268,7 @@ async def live_speak(request: Request):
         try:
             resp = await _gemini_tts_core(
                 GeminiTTSRequest(text=text, voice="Kore"), GEMINI_API_KEY)
-            return Response(content=resp.body, media_type="audio/wav")
+            return Response(content=_speak_trim_wav(resp.body), media_type="audio/wav")
         except Exception:
             pass
     try:
