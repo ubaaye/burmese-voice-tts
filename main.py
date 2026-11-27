@@ -3174,6 +3174,7 @@ async def live_speak(request: Request):
         body = {}
     code = str(body.get("code") or "").strip()
     text = str(body.get("text") or "").strip()
+    engine = str(body.get("engine") or "edge").strip().lower()
     feats = await _get_features()
     want = str(feats.get("live_speak_code_hash") or "")
     if not want:
@@ -3190,6 +3191,16 @@ async def live_speak(request: Request):
     if len(_SPEAK_TIMES) >= 45:
         return JSONResponse({"ok": False, "error": "ခဏစောင့်ပါ (rate limit)"}, status_code=429)
     _SPEAK_TIMES.append(now)
+    if engine == "gemini":
+        # Owner's preferred voice (Kore). Any Gemini failure (quota
+        # 429, outage) falls back to Edge Thiha in the SAME request so
+        # the comment reader never stalls mid-LIVE.
+        try:
+            resp = await _gemini_tts_core(
+                GeminiTTSRequest(text=text, voice="Kore"), GEMINI_API_KEY)
+            return Response(content=resp.body, media_type="audio/wav")
+        except Exception:
+            pass
     try:
         path = await _edge_synth_file(text, "my-MM-ThihaNeural", "+0%", "+0Hz")
     except Exception:
