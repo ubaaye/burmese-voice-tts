@@ -21,7 +21,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -2541,7 +2541,7 @@ async def admin_users_set_controls(user_id: str, request: Request):
 # switch is off; a per-user admin disable ("vox" in user_controls)
 # still blocks any non-owner it is set on.
 
-_FEATURES_DEFAULT = {"vox_enabled": False, "vox_url": "", "euler_api_key": ""}
+_FEATURES_DEFAULT = {"vox_enabled": False, "vox_url": "", "euler_api_key": "", "live_setup_code_hash": ""}
 
 _VOX_OFF_MSG = (
     "VoxCPM is turned off by the admin. "
@@ -2567,10 +2567,12 @@ def _features_from_value(value) -> dict:
         return dict(_FEATURES_DEFAULT)
     url = value.get("vox_url")
     ekey = value.get("euler_api_key")
+    shash = value.get("live_setup_code_hash")
     return {
         "vox_enabled": bool(value.get("vox_enabled")),
         "vox_url": url if isinstance(url, str) else "",
         "euler_api_key": ekey if isinstance(ekey, str) else "",
+        "live_setup_code_hash": shash if isinstance(shash, str) else "",
     }
 
 
@@ -2975,3 +2977,78 @@ async def live_ws_relay(websocket: WebSocket):
             await websocket.close(code=4502, reason="Upstream connect failed")
         except Exception:
             pass
+
+
+# ---------- One-time Euler key setup (owner pastes the key ONCE) ----------
+# The owner opens /live-setup, enters a one-time setup code (issued by the
+# assistant; only its SHA-256 hash is stored) plus the Euler API key. The
+# key is stored in the server settings and the code is burned. Afterwards
+# the LIVE relay works with no key in any page or file.
+_LIVE_SETUP_HTML = """<!DOCTYPE html>
+<html lang="my"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LIVE Key Setup</title>
+<style>
+body{background:#0b1220;color:#e8edf5;font-family:system-ui,sans-serif;margin:0;padding:24px}
+.card{max-width:420px;margin:8vh auto;background:#131c2e;border:1px solid #263650;border-radius:16px;padding:22px}
+h1{font-size:19px;margin:0 0 6px}p{color:#9fb0c9;font-size:14px;line-height:1.55}
+label{display:block;font-size:13px;color:#9fb0c9;margin:14px 0 5px}
+input{width:100%;box-sizing:border-box;background:#0b1220;border:1px solid #263650;border-radius:10px;color:#e8edf5;padding:12px;font-size:15px}
+button{width:100%;margin-top:18px;background:#2563eb;color:#fff;border:0;border-radius:10px;padding:13px;font-size:16px;font-weight:600}
+#msg{margin-top:14px;font-size:14px;line-height:1.55}
+</style></head><body><div class="card">
+<h1>&#128273; LIVE Key Setup</h1>
+<p>Euler Stream API Key ကို ဒီ server ထဲမှာ <b>တစ်ခါပဲ</b> သိမ်းထားဖို့ပါ။ သိမ်းပြီးရင် MY LIVE STUDIO မှာ key ထည့်စရာ မလိုတော့ပါဘူး။</p>
+<label>Setup Code (Nelo ပေးတဲ့ code)</label>
+<input id="code" autocomplete="off" placeholder="setup code">
+<label>Euler Stream API Key</label>
+<input id="key" type="password" autocomplete="off" placeholder="Euler API Key">
+<button id="btn">သိမ်းမယ်</button>
+<div id="msg"></div>
+</div>
+<script>
+document.getElementById('btn').onclick = async () => {
+  const msg = document.getElementById('msg');
+  const code = document.getElementById('code').value.trim();
+  const key = document.getElementById('key').value.trim();
+  if (!code || !key) { msg.textContent = '❌ Code ရော Key ရော ထည့်ပါ'; return; }
+  msg.textContent = '⏳ သိမ်းနေတယ်…';
+  try {
+    const r = await fetch('/api/live/setup-key', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code: code, euler_api_key: key})});
+    const j = await r.json();
+    if (j.ok) { msg.textContent = '✅ သိမ်းပြီးပြီ! MY LIVE STUDIO မှာ "Backup server" ခလုတ်ကို key မထည့်ဘဲ နှိပ်လို့ရပါပြီ။'; document.getElementById('key').value = ''; }
+    else { msg.textContent = '❌ ' + (j.error || 'မအောင်မြင်ပါ'); }
+  } catch (e) { msg.textContent = '❌ Server နဲ့ ချိတ်လို့ မရပါ — ခဏနေမှ ပြန်စမ်းပါ'; }
+};
+</script></body></html>"""
+
+
+@app.get("/live-setup", response_class=HTMLResponse)
+async def live_setup_page():
+    return HTMLResponse(_LIVE_SETUP_HTML)
+
+
+@app.post("/api/live/setup-key")
+async def live_setup_key(request: Request):
+    import hashlib as _hashlib
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    code = str(body.get("code") or "").strip()
+    key = str(body.get("euler_api_key") or "").strip()
+    if not key:
+        return JSONResponse({"ok": False, "error": "Euler API Key ထည့်ပါ"}, status_code=400)
+    feats = await _get_features()
+    want = str(feats.get("live_setup_code_hash") or "")
+    if not want:
+        return JSONResponse({"ok": False, "error": "Setup code မရှိတော့ပါ (သုံးပြီးသား ဖြစ်နိုင်ပါတယ်) — Nelo ဆီ code အသစ် တောင်းပါ"}, status_code=403)
+    if not code or _hashlib.sha256(code.encode("utf-8")).hexdigest() != want:
+        return JSONResponse({"ok": False, "error": "Setup code မှားနေပါတယ်"}, status_code=403)
+    try:
+        await _set_features({"euler_api_key": key, "live_setup_code_hash": ""})
+    except HTTPException:
+        return JSONResponse({"ok": False, "error": "Server မှာ သိမ်းလို့ မရပါ"}, status_code=503)
+    return {"ok": True}
